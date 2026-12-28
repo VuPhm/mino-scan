@@ -3,9 +3,10 @@ use core_intel::{
     parse_invoice, BoundingBox, OcrSpan, ParsedInvoice,
 };
 use core_pdf::{
-    build_searchable_pdf, extract_page_images, extract_page_ocr_blocks, extract_page_text,
-    extract_pages, merge_pdfs, redact_pdf, rotate_page, OcrTextLayerBlock, PageRedaction, PdfBBox,
-    PdfBuildOptions, ScanPageInput,
+    apply_scan_filter, build_searchable_pdf, detect_document_quad, encode_rgb_jpeg,
+    extract_page_images, extract_page_ocr_blocks, extract_page_text, extract_pages, merge_pdfs,
+    redact_pdf, rotate_page, warp_perspective, OcrTextLayerBlock, PageRedaction, PdfBBox,
+    PdfBuildOptions, QuadPoint, ScanFilterMode, ScanPageInput,
 };
 use js_sys::{Array, Uint8Array};
 use lopdf::Document;
@@ -67,7 +68,15 @@ struct WasmScanPageInput {
     ocr_blocks: Vec<WasmOcrBlock>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+fn parse_filter_mode(mode: &str) -> ScanFilterMode {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "original" => ScanFilterMode::Original,
+        "bw" | "black_and_white" | "blackandwhite" => ScanFilterMode::BlackAndWhite,
+        _ => ScanFilterMode::MagicColor,
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct WasmPdfBuildOptions {
     #[serde(default = "default_jpeg_quality")]
     jpeg_quality: u8,
@@ -75,6 +84,8 @@ struct WasmPdfBuildOptions {
     enhance_paper: bool,
     #[serde(default)]
     max_edge_px: Option<u32>,
+    #[serde(default)]
+    filter_mode: Option<String>,
 }
 
 fn default_jpeg_quality() -> u8 {
@@ -91,6 +102,7 @@ impl Default for WasmPdfBuildOptions {
             jpeg_quality: default_jpeg_quality(),
             enhance_paper: default_enhance_paper(),
             max_edge_px: None,
+            filter_mode: None,
         }
     }
 }
@@ -101,6 +113,7 @@ impl From<WasmPdfBuildOptions> for PdfBuildOptions {
             jpeg_quality: o.jpeg_quality.clamp(1, 100),
             enhance_paper: o.enhance_paper,
             max_edge_px: o.max_edge_px,
+            filter_mode: o.filter_mode.as_deref().map(parse_filter_mode),
         }
     }
 }
@@ -195,6 +208,29 @@ pub fn wasm_parse_invoice(ocr_text: &str) -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub fn wasm_fold_search_text(text: &str) -> String {
     fold_lower(text)
+}
+
+#[wasm_bindgen]
+pub fn wasm_detect_document_quad(image_bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let img = image::load_from_memory(image_bytes).map_err(to_js_err)?;
+    let quad = detect_document_quad(&img);
+    to_js_value(&quad)
+}
+
+#[wasm_bindgen]
+pub fn wasm_warp_and_filter_image(
+    image_bytes: &[u8],
+    corners_js: JsValue,
+    filter_mode: &str,
+    max_edge_px: Option<u32>,
+    jpeg_quality: u8,
+) -> Result<Vec<u8>, JsValue> {
+    let corners: [QuadPoint; 4] = from_js_value(corners_js)?;
+    let img = image::load_from_memory(image_bytes).map_err(to_js_err)?;
+    let warped = warp_perspective(&img, corners, max_edge_px).map_err(to_js_err)?;
+    let filtered = apply_scan_filter(&image::DynamicImage::ImageRgb8(warped), parse_filter_mode(filter_mode))
+        .to_rgb8();
+    encode_rgb_jpeg(&filtered, jpeg_quality.clamp(1, 100)).map_err(to_js_err)
 }
 
 #[wasm_bindgen]

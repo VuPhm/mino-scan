@@ -67,6 +67,15 @@ pub struct ScanPageInput {
     pub ocr_blocks: Vec<OcrTextLayerBlock>,
 }
 
+/// Document scan color filter applied to page images before PDF packaging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScanFilterMode {
+    #[default]
+    MagicColor,
+    Original,
+    BlackAndWhite,
+}
+
 /// Encoding and cleanup options for building Searchable PDFs.
 #[derive(Debug, Clone, Copy)]
 pub struct PdfBuildOptions {
@@ -76,6 +85,20 @@ pub struct PdfBuildOptions {
     pub enhance_paper: bool,
     /// Optional safety target max edge in pixels (`None` preserves original size).
     pub max_edge_px: Option<u32>,
+    /// Explicit scan filter mode; when `None`, falls back to `enhance_paper`.
+    pub filter_mode: Option<ScanFilterMode>,
+}
+
+impl PdfBuildOptions {
+    pub fn effective_filter_mode(&self) -> ScanFilterMode {
+        if let Some(mode) = self.filter_mode {
+            mode
+        } else if self.enhance_paper {
+            ScanFilterMode::MagicColor
+        } else {
+            ScanFilterMode::Original
+        }
+    }
 }
 
 impl Default for PdfBuildOptions {
@@ -84,6 +107,7 @@ impl Default for PdfBuildOptions {
             jpeg_quality: 78,
             enhance_paper: true,
             max_edge_px: None,
+            filter_mode: None,
         }
     }
 }

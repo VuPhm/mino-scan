@@ -1,7 +1,17 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const certDir = path.resolve(__dirname, '../../.certs');
+const certPath = path.join(certDir, 'dev.crt');
+const keyPath = path.join(certDir, 'dev.key');
+const useHttps =
+  process.env.VITE_HTTPS === '1' && fs.existsSync(certPath) && fs.existsSync(keyPath);
 
 export default defineConfig({
   plugins: [
@@ -67,10 +77,22 @@ export default defineConfig({
     format: 'es',
   },
   optimizeDeps: {
-    exclude: ['tesseract.js'],
+    include: ['tesseract.js'],
   },
   server: {
     port: 5173,
     host: true,
+    allowedHosts: true,
+    https: useHttps
+      ? {
+          cert: fs.readFileSync(certPath),
+          key: fs.readFileSync(keyPath),
+        }
+      : undefined,
+  },
+  preview: {
+    port: 4173,
+    host: true,
+    allowedHosts: true,
   },
 });

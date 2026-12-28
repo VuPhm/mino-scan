@@ -105,10 +105,10 @@ fn estimate_bt_group_bbox(ops: &[Operation], page_w: f32, page_h: f32) -> Option
     Some(PdfBBox::new(x, y, w, h))
 }
 
-fn collect_page_image_ids(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
-    let mut ids = Vec::new();
+pub(crate) fn collect_page_image_entries(doc: &Document, page_id: ObjectId) -> Vec<(String, ObjectId)> {
+    let mut entries = Vec::new();
     let Ok(page_dict) = doc.get_dictionary(page_id) else {
-        return ids;
+        return entries;
     };
     let res_obj = page_dict.get(b"Resources").ok();
     let res_dict = match res_obj {
@@ -117,7 +117,7 @@ fn collect_page_image_ids(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
         _ => None,
     };
     let Some(res_dict) = res_dict else {
-        return ids;
+        return entries;
     };
     let xobj_entry = res_dict.get(b"XObject").ok();
     let xobj_dict = match xobj_entry {
@@ -126,21 +126,28 @@ fn collect_page_image_ids(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
         _ => None,
     };
     let Some(xobj_dict) = xobj_dict else {
-        return ids;
+        return entries;
     };
 
-    for (_, obj) in xobj_dict.iter() {
+    for (name, obj) in xobj_dict.iter() {
         if let Object::Reference(id) = obj {
             if let Ok(Object::Stream(stream)) = doc.get_object(*id) {
                 if let Ok(Object::Name(subtype)) = stream.dict.get(b"Subtype") {
                     if subtype == b"Image" {
-                        ids.push(*id);
+                        entries.push((String::from_utf8_lossy(name).into_owned(), *id));
                     }
                 }
             }
         }
     }
-    ids
+    entries
+}
+
+pub(crate) fn collect_page_image_ids(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
+    collect_page_image_entries(doc, page_id)
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect()
 }
 
 /// Applies **True Redaction** to a PDF:

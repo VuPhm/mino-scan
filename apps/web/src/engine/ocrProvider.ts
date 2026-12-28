@@ -7,7 +7,10 @@ export interface OcrProgressEvent {
 }
 
 export interface OcrResult {
+  /** Phrase / table-column level blocks for precise selectable text layers & PDF text positioning. */
   blocks: OcrBlock[];
+  /** Line-level blocks for `core-intel` classification, invoice parsing & PII context detection. */
+  lineBlocks: OcrBlock[];
   fullText: string;
 }
 
@@ -33,9 +36,15 @@ interface TessBBox {
   y1: number;
 }
 
+interface TessWord {
+  text: string;
+  bbox?: TessBBox;
+}
+
 interface TessLine {
   text: string;
   bbox?: TessBBox;
+  words?: TessWord[];
 }
 
 interface TessParagraph {
@@ -100,6 +109,73 @@ function extractLinesFromData(data: TessRecognizeData): TessLine[] {
 }
 
 /**
+ * Splits a visual line into phrase/column-level OCR blocks when the horizontal gap
+ * between two consecutive words exceeds `1.6 * lineHeight`.
+ */
+function splitLineIntoPhraseBlocks(
+  line: TessLine,
+  imageWidth: number,
+  imageHeight: number,
+): OcrBlock[] {
+  const lineText = line.text.replace(/\s+/g, ' ').trim();
+  if (!lineText) return [];
+
+  const lineNormBBox = normalizeBBox(line.bbox, imageWidth, imageHeight);
+  const words = Array.isArray(line.words)
+    ? line.words.filter((w) => w && typeof w.text === 'string' && w.text.trim().length > 0)
+    : [];
+
+  if (words.length === 0 || words.some((w) => !w.bbox)) {
+    return [{ text: lineText, bbox: lineNormBBox }];
+  }
+
+  const wordHeights = words
+    .map((w) => Math.max(1, (w.bbox!.y1 - w.bbox!.y0)))
+    .sort((a, b) => a - b);
+  const medianWordH = wordHeights[Math.floor(wordHeights.length / 2)] ?? 12;
+  const lineHeightPx = line.bbox ? Math.max(1, line.bbox.y1 - line.bbox.y0) : medianWordH;
+  const gapThresholdPx = 1.6 * lineHeightPx;
+
+  const phrases: OcrBlock[] = [];
+  let curTexts: string[] = [];
+  let curBox: TessBBox | null = null;
+  let prevBox: TessBBox | null = null;
+
+  const flush = () => {
+    if (curTexts.length === 0) return;
+    phrases.push({
+      text: curTexts.join(' ').replace(/\s+/g, ' ').trim(),
+      bbox: curBox ? normalizeBBox(curBox, imageWidth, imageHeight) : lineNormBBox,
+    });
+    curTexts = [];
+    curBox = null;
+  };
+
+  for (const w of words) {
+    const wb = w.bbox!;
+    const wt = w.text.replace(/\s+/g, ' ').trim();
+    if (!wt) continue;
+
+    if (prevBox && wb.x0 - prevBox.x1 > gapThresholdPx) {
+      flush();
+    }
+    curTexts.push(wt);
+    curBox = curBox
+      ? {
+          x0: Math.min(curBox.x0, wb.x0),
+          y0: Math.min(curBox.y0, wb.y0),
+          x1: Math.max(curBox.x1, wb.x1),
+          y1: Math.max(curBox.y1, wb.y1),
+        }
+      : { ...wb };
+    prevBox = wb;
+  }
+  flush();
+
+  return phrases.length > 0 ? phrases : [{ text: lineText, bbox: lineNormBBox }];
+}
+
+/**
  * Lazy-loaded Tesseract.js provider for Vietnamese + English (`vie+eng`).
  * Only downloads the OCR engine & traineddata when the user scans the first document.
  */
@@ -160,20 +236,27 @@ export class TesseractOcrProvider implements OcrProvider {
 
       const data = result.data ?? {};
       const lines = extractLinesFromData(data);
-      const blocks: OcrBlock[] = lines
-        .map((line) => {
-          const text = line.text.replace(/\s+/g, ' ').trim();
-          return {
-            text,
-            bbox: normalizeBBox(line.bbox, imageWidth, imageHeight),
-          };
-        })
-        .filter((b) => b.text.length > 0);
+
+      const lineBlocks: OcrBlock[] = [];
+      const phraseBlocks: OcrBlock[] = [];
+
+      for (const line of lines) {
+        const text = line.text.replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+        lineBlocks.push({
+          text,
+          bbox: normalizeBBox(line.bbox, imageWidth, imageHeight),
+        });
+        for (const phrase of splitLineIntoPhraseBlocks(line, imageWidth, imageHeight)) {
+          phraseBlocks.push(phrase);
+        }
+      }
 
       const fallbackText = (data.text ?? '').trim();
-      const fullText = blocks.length > 0 ? blocks.map((b) => b.text).join('\n') : fallbackText;
+      const fullText =
+        lineBlocks.length > 0 ? lineBlocks.map((b) => b.text).join('\n') : fallbackText;
 
-      return { blocks, fullText };
+      return { blocks: phraseBlocks, lineBlocks, fullText };
     } finally {
       this.activeProgressCb = null;
     }

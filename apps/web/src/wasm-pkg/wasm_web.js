@@ -31,6 +31,20 @@ export function wasm_build_searchable_pdf(pages_js, options_js) {
 }
 
 /**
+ * @param {Uint8Array | number[]} image_bytes
+ * @returns {any}
+ */
+export function wasm_detect_document_quad(image_bytes) {
+    const ptr0 = passArray8ToWasm0(image_bytes, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.wasm_detect_document_quad(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * @param {any} blocks_js
  * @returns {any}
  */
@@ -251,6 +265,37 @@ export function wasm_rotate_pdf_page(pdf_bytes, page_number, delta_degrees) {
     var v4 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v4;
+}
+
+/**
+ * @param {Uint8Array | number[]} image_bytes
+ * @param {any} corners_js
+ * @param {string} filter_mode
+ * @param {number | null | undefined} max_edge_px
+ * @param {number} jpeg_quality
+ * @returns {Uint8Array}
+ */
+export function wasm_warp_and_filter_image(image_bytes, corners_js, filter_mode, max_edge_px, jpeg_quality) {
+    const val3 = +(isLikeNone(max_edge_px) ? Number.MAX_SAFE_INTEGER : (max_edge_px) >>> 0);
+    const val4 = +jpeg_quality;
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passArray8ToWasm0(image_bytes, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(filter_mode, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.wasm_warp_and_filter_image(ptr0, len0, corners_js, ptr1, len1, val3, val4);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v5 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v5;
 }
 function __wbg_get_imports() {
     const import0 = {

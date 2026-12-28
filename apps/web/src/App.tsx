@@ -17,7 +17,14 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { AppLang, DocCategory, ScanProgress, StoredDocument, StoredInvoice } from './engine/types';
+import type {
+  AppLang,
+  DocCategory,
+  ScanPageInputConfig,
+  ScanProgress,
+  StoredDocument,
+  StoredInvoice,
+} from './engine/types';
 import { scanWorkerClient } from './engine/workerClient';
 import { getBinaryBlob, putBinaryBlob } from './storage/opfsStore';
 import {
@@ -29,9 +36,17 @@ import {
   upsertDocumentRecord,
 } from './storage/db';
 import { CATEGORY_LABELS, TEXT } from './i18n';
-import { downloadBlob, downloadBytes, formatBytes, formatMoney, isIosSafariNotStandalone } from './utils';
+import {
+  downloadBlob,
+  downloadBytes,
+  formatBytes,
+  formatMoney,
+  generateId,
+  isIosSafariNotStandalone,
+} from './utils';
 import { DocumentDetail } from './components/DocumentDetail';
 import { SettingsModal } from './components/SettingsModal';
+import { ScanCropperModal } from './components/ScanCropperModal';
 
 const CATEGORY_FILTERS: Array<DocCategory | 'All'> = [
   'All',
@@ -89,6 +104,7 @@ export function App() {
 
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [pendingCropFiles, setPendingCropFiles] = useState<File[] | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showIosBanner, setShowIosBanner] = useState(() => isIosSafariNotStandalone());
@@ -149,6 +165,7 @@ export function App() {
 
   const formatProgressLabel = (p: ScanProgress): string => {
     if (p.stage === 'ram-guard') return t.stageRamGuard;
+    if (p.stage === 'warping') return t.stageWarping;
     if (p.stage === 'ocr-loading') {
       if (p.message.startsWith('first-load:')) return t.firstOcrLoad;
       return t.stageRecognizing;
@@ -160,79 +177,66 @@ export function App() {
     return t.processing;
   };
 
-  const handleIngestFiles = useCallback(
-    async (fileList: FileList | File[]) => {
-      const files = Array.from(fileList).filter(
-        (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp)$/i.test(f.name),
-      );
-      if (files.length === 0) return;
+  const handleIngestFiles = useCallback((fileList: FileList | File[]) => {
+    const files = Array.from(fileList).filter(
+      (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp)$/i.test(f.name),
+    );
+    if (files.length === 0) return;
+    setScanError(null);
+    setPendingCropFiles(files);
+  }, []);
 
+  const handleConfirmCropPages = useCallback(
+    async (pages: ScanPageInputConfig[]) => {
+      setPendingCropFiles(null);
+      if (pages.length === 0) return;
       setScanError(null);
-      let lastCreatedId: string | null = null;
+      try {
+        const result = await scanWorkerClient.scanPages(pages, (prog) => setScanProgress(prog));
+        setScanProgress({
+          stage: 'saving',
+          percent: 98,
+          message: 'Saving locally...',
+          fileIndex: pages.length,
+          fileCount: pages.length,
+        });
 
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        try {
-          const buf = await file.arrayBuffer();
-          const result = await scanWorkerClient.scanImage(
-            buf,
-            file.type || 'image/jpeg',
-            (prog) =>
-              setScanProgress({
-                ...prog,
-                fileIndex: i + 1,
-                fileCount: files.length,
-              }),
-          );
+        const id = generateId();
+        const pdfKey = `${id}.pdf`;
+        const thumbnailKey = `${id}_thumb.jpg`;
+        await Promise.all([
+          putBinaryBlob(pdfKey, result.pdfBytes),
+          putBinaryBlob(thumbnailKey, result.thumbnailBytes),
+        ]);
 
-          setScanProgress({
-            stage: 'saving',
-            percent: 98,
-            message: 'Saving locally...',
-            fileIndex: i + 1,
-            fileCount: files.length,
-          });
+        const now = new Date().toISOString();
+        const record: StoredDocument = {
+          id,
+          filename: result.analysis.suggested_filename,
+          category: result.analysis.category,
+          documentDate: result.analysis.document_date ?? null,
+          pageCount: result.pageCount,
+          fileSizeBytes: result.pdfBytes.byteLength,
+          ocrText: result.ocrText,
+          searchFolded: result.searchFolded,
+          piiMatches: result.analysis.pii_matches,
+          redactedCount: 0,
+          hasInvoice: Boolean(result.analysis.invoice),
+          invoiceTotal: result.analysis.invoice?.total_amount ?? null,
+          invoiceCurrency: result.analysis.invoice?.currency ?? null,
+          pdfKey,
+          thumbnailKey,
+          createdAt: now,
+          updatedAt: now,
+        };
 
-          const id = crypto.randomUUID();
-          const pdfKey = `${id}.pdf`;
-          const thumbnailKey = `${id}_thumb.jpg`;
-          await Promise.all([
-            putBinaryBlob(pdfKey, result.pdfBytes),
-            putBinaryBlob(thumbnailKey, result.thumbnailBytes),
-          ]);
-
-          const now = new Date().toISOString();
-          const record: StoredDocument = {
-            id,
-            filename: result.analysis.suggested_filename,
-            category: result.analysis.category,
-            documentDate: result.analysis.document_date ?? null,
-            pageCount: result.pageCount,
-            fileSizeBytes: result.pdfBytes.byteLength,
-            ocrText: result.ocrText,
-            searchFolded: result.searchFolded,
-            piiMatches: result.analysis.pii_matches,
-            redactedCount: 0,
-            hasInvoice: Boolean(result.analysis.invoice),
-            invoiceTotal: result.analysis.invoice?.total_amount ?? null,
-            invoiceCurrency: result.analysis.invoice?.currency ?? null,
-            pdfKey,
-            thumbnailKey,
-            createdAt: now,
-            updatedAt: now,
-          };
-
-          await upsertDocumentRecord(record, result.analysis.invoice ?? null);
-          lastCreatedId = id;
-          await refreshStore();
-        } catch (err) {
-          setScanError(err instanceof Error ? err.message : String(err));
-        }
-      }
-
-      setScanProgress(null);
-      if (files.length === 1 && lastCreatedId) {
-        setSelectedDocId(lastCreatedId);
+        await upsertDocumentRecord(record, result.analysis.invoice ?? null);
+        await refreshStore();
+        setSelectedDocId(id);
+      } catch (err) {
+        setScanError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setScanProgress(null);
       }
     },
     [refreshStore],
@@ -589,6 +593,15 @@ export function App() {
       )}
 
       <SettingsModal lang={lang} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+
+      {pendingCropFiles && (
+        <ScanCropperModal
+          lang={lang}
+          files={pendingCropFiles}
+          onCancel={() => setPendingCropFiles(null)}
+          onConfirm={handleConfirmCropPages}
+        />
+      )}
     </div>
   );
 }

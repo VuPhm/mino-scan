@@ -1,11 +1,11 @@
 use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Document, Object, ObjectId, Stream, StringFormat};
 
-use crate::image_proc::{downscale_if_needed, encode_rgb_jpeg, enhance_document_image};
+use crate::image_proc::{apply_scan_filter, downscale_if_needed, encode_rgb_jpeg};
 use crate::types::{OcrTextLayerBlock, PdfBuildOptions, PdfError, ScanPageInput};
 
 /// Default A4 width in PDF points (`210mm`).
-const A4_WIDTH_PT: f32 = 595.28;
+pub(crate) const A4_WIDTH_PT: f32 = 595.28;
 
 /// Encodes a Rust UTF-8 string into UTF-16BE bytes for PDF `/Identity-H` Type0 fonts.
 pub(crate) fn encode_utf16be(text: &str) -> Vec<u8> {
@@ -72,6 +72,7 @@ end\n";
             "Supplement" => 0,
         },
         "FontDescriptor" => font_descriptor_id,
+        "CIDToGIDMap" => "Identity",
         "DW" => 500,
     });
 
@@ -104,9 +105,7 @@ pub fn build_searchable_pdf(
         if let Some(max_edge) = options.max_edge_px {
             img = downscale_if_needed(img, max_edge);
         }
-        if options.enhance_paper {
-            img = enhance_document_image(&img);
-        }
+        img = apply_scan_filter(&img, options.effective_filter_mode());
         let rgb = img.to_rgb8();
         let (img_w, img_h) = rgb.dimensions();
         if img_w == 0 || img_h == 0 {
@@ -173,7 +172,7 @@ pub fn build_searchable_pdf(
     Ok(out)
 }
 
-fn build_page_content_stream(
+pub(crate) fn build_page_content_stream(
     img_name: &str,
     page_w_pt: f32,
     page_h_pt: f32,

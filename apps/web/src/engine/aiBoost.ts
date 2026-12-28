@@ -2,6 +2,11 @@ import type { Currency, ParsedInvoice } from './types';
 
 export const GEMINI_API_KEY_STORAGE = 'minoscan_gemini_api_key';
 
+export interface AiBoostResult {
+  invoice: ParsedInvoice;
+  full_text: string | null;
+}
+
 export function getSavedGeminiApiKey(): string {
   try {
     return localStorage.getItem(GEMINI_API_KEY_STORAGE)?.trim() ?? '';
@@ -54,7 +59,7 @@ function toNumberOrNull(v: unknown): number | null {
 }
 
 /**
- * BYOK (Bring Your Own Key) Gemini Flash invoice extractor.
+ * BYOK (Bring Your Own Key) Gemini Flash invoice & full-text extractor.
  * Called ONLY when the user explicitly clicks "AI Boost".
  * Requests go directly from the browser to Google Generative Language API.
  */
@@ -62,7 +67,7 @@ export async function extractInvoiceWithGeminiByok(
   pageJpegBytes: Uint8Array,
   ocrTextHint: string,
   apiKey: string,
-): Promise<ParsedInvoice> {
+): Promise<AiBoostResult> {
   const trimmedKey = apiKey.trim();
   if (!trimmedKey) {
     throw new Error('Missing Gemini API Key. Configure it in Settings first.');
@@ -70,10 +75,11 @@ export async function extractInvoiceWithGeminiByok(
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(trimmedKey)}`;
   const prompt = [
-    'You are an accurate Vietnamese & English invoice extraction engine.',
-    'Extract structured invoice fields from the attached page image (and OCR hint text if helpful).',
+    'You are an accurate Vietnamese & English document OCR and invoice extraction engine.',
+    '1. Transcribe ALL visible text on the page cleanly into `full_text` preserving line breaks and Vietnamese diacritics. Accurately recover characters that are partially covered by red rubber stamps, seals, or handwritten blue signatures.',
+    '2. Extract structured invoice fields from the attached page image (and OCR hint text if helpful).',
     'Return ONLY valid JSON matching this schema (use null for missing fields):',
-    '{"vendor_name": string|null, "tax_id": string|null, "invoice_number": string|null, "issue_date": "YYYY-MM-DD"|null, "subtotal": number|null, "vat_rate": number|null, "vat_amount": number|null, "total_amount": number|null, "currency": "VND"|"USD"|"EUR"|"GBP"|"JPY"|""}',
+    '{"full_text": string|null, "vendor_name": string|null, "tax_id": string|null, "invoice_number": string|null, "issue_date": "YYYY-MM-DD"|null, "subtotal": number|null, "vat_rate": number|null, "vat_amount": number|null, "total_amount": number|null, "currency": "VND"|"USD"|"EUR"|"GBP"|"JPY"|""}',
     'For VND amounts like "1.250.000 đ", output 1250000 as a plain JSON number.',
     ocrTextHint ? `OCR hint:\n${ocrTextHint.slice(0, 3000)}` : '',
   ]
@@ -119,9 +125,13 @@ export async function extractInvoiceWithGeminiByok(
     .trim();
 
   const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-  return {
-    vendor_name: typeof parsed.vendor_name === 'string' && parsed.vendor_name.trim() ? parsed.vendor_name.trim() : null,
-    tax_id: typeof parsed.tax_id === 'string' && parsed.tax_id.trim() ? parsed.tax_id.trim() : null,
+  const invoice: ParsedInvoice = {
+    vendor_name:
+      typeof parsed.vendor_name === 'string' && parsed.vendor_name.trim()
+        ? parsed.vendor_name.trim()
+        : null,
+    tax_id:
+      typeof parsed.tax_id === 'string' && parsed.tax_id.trim() ? parsed.tax_id.trim() : null,
     invoice_number:
       typeof parsed.invoice_number === 'string' && parsed.invoice_number.trim()
         ? parsed.invoice_number.trim()
@@ -136,4 +146,11 @@ export async function extractInvoiceWithGeminiByok(
     total_amount: toNumberOrNull(parsed.total_amount),
     currency: normalizeCurrency(parsed.currency),
   };
+
+  const fullText =
+    typeof parsed.full_text === 'string' && parsed.full_text.trim().length > 0
+      ? parsed.full_text.trim()
+      : null;
+
+  return { invoice, full_text: fullText };
 }

@@ -2,15 +2,23 @@ import type {
   Currency,
   DocCategory,
   DocumentAnalysis,
+  DocumentQuad,
   OcrBlock,
   PageRedaction,
   ParsedInvoice,
   PdfBuildOptions,
   PiiMatch,
   ProcessedScanResult,
+  QuadPoint,
+  ScanFilterMode,
+  ScanPageInputConfig,
   ScanProgress,
 } from './types';
-import { preprocessImageForScan } from './ramGuard';
+import {
+  makeOcrAndThumbFromCleanJpeg,
+  normalizeImageOrientation,
+  preprocessImageForScan,
+} from './ramGuard';
 import { TesseractOcrProvider } from './ocrProvider';
 
 type WasmModule = typeof import('../wasm-pkg/wasm_web');
@@ -40,6 +48,9 @@ function todayIso(): string {
 export interface WorkerRequest {
   id: number;
   type:
+    | 'detectQuad'
+    | 'previewWarpFilter'
+    | 'scanPages'
     | 'scanImage'
     | 'scanAppendPage'
     | 'redactPdf'
@@ -69,6 +80,166 @@ function emitProgress(id: number, progress: ScanProgress) {
   self.postMessage({ id, ok: true, progress } satisfies WorkerResponse);
 }
 
+const FULL_FRAME_CORNERS: [QuadPoint, QuadPoint, QuadPoint, QuadPoint] = [
+  { x: 0, y: 0 },
+  { x: 1, y: 0 },
+  { x: 1, y: 1 },
+  { x: 0, y: 1 },
+];
+
+async function processMultiplePages(
+  id: number,
+  pages: ScanPageInputConfig[],
+  fallbackDate?: string,
+  pdfOptions?: Partial<PdfBuildOptions>,
+): Promise<ProcessedScanResult> {
+  if (pages.length === 0) {
+    throw new Error('At least one page is required');
+  }
+
+  const wasm = await getWasm();
+  const total = pages.length;
+  const pdfPages: Array<{ image_bytes: Uint8Array; ocr_blocks: OcrBlock[] }> = [];
+  const allLineBlocks: OcrBlock[] = [];
+  const allPhraseBlocks: OcrBlock[] = [];
+  const allTexts: string[] = [];
+  let thumbnailBytes: Uint8Array | null = null;
+
+  for (let i = 0; i < total; i++) {
+    const page = pages[i];
+    const basePct = Math.round((i / total) * 80);
+    const spanPct = Math.max(10, Math.round(80 / total));
+
+    emitProgress(id, {
+      stage: 'warping',
+      percent: basePct + Math.round(spanPct * 0.15),
+      message: 'Dewarping & cleaning shadow...',
+      fileIndex: i + 1,
+      fileCount: total,
+    });
+
+    const cleanJpeg = wasm.wasm_warp_and_filter_image(
+      new Uint8Array(page.buffer),
+      page.corners,
+      page.filterMode,
+      2200,
+      84,
+    );
+
+    const prepared = await makeOcrAndThumbFromCleanJpeg(cleanJpeg);
+    if (!thumbnailBytes) {
+      thumbnailBytes = prepared.thumbnailBytes;
+    }
+
+    emitProgress(id, {
+      stage: 'ocr-loading',
+      percent: basePct + Math.round(spanPct * 0.30),
+      message: 'Initializing on-device OCR (vie+eng)...',
+      fileIndex: i + 1,
+      fileCount: total,
+    });
+
+    const ocrResult = await ocrProvider.recognize(
+      prepared.ocrBlob,
+      prepared.ocrWidth,
+      prepared.ocrHeight,
+      (evt) => {
+        if (
+          evt.status.includes('loading') ||
+          evt.status.includes('initializing') ||
+          evt.status.includes('downloading')
+        ) {
+          emitProgress(id, {
+            stage: 'ocr-loading',
+            percent: basePct + Math.round(spanPct * (0.30 + evt.progress * 0.25)),
+            message: evt.isFirstLoad
+              ? `first-load:${Math.round(evt.progress * 100)}`
+              : `loading:${Math.round(evt.progress * 100)}`,
+            fileIndex: i + 1,
+            fileCount: total,
+          });
+        } else if (evt.status.includes('recognizing')) {
+          emitProgress(id, {
+            stage: 'ocr-recognizing',
+            percent: basePct + Math.round(spanPct * (0.55 + evt.progress * 0.40)),
+            message: `recognizing:${Math.round(evt.progress * 100)}`,
+            fileIndex: i + 1,
+            fileCount: total,
+          });
+        }
+      },
+    );
+
+    pdfPages.push({
+      image_bytes: cleanJpeg,
+      ocr_blocks: ocrResult.blocks.filter((b) => Boolean(b.bbox)),
+    });
+    if (i === 0) {
+      allPhraseBlocks.push(...ocrResult.blocks);
+    }
+    allLineBlocks.push(...ocrResult.lineBlocks);
+    if (ocrResult.fullText.trim()) {
+      allTexts.push(ocrResult.fullText.trim());
+    }
+  }
+
+  emitProgress(id, {
+    stage: 'analyzing',
+    percent: 84,
+    message: 'Analyzing document, PII & invoice fields...',
+    fileIndex: total,
+    fileCount: total,
+  });
+
+  const analysis = wasm.wasm_analyze_document(
+    allLineBlocks,
+    fallbackDate || todayIso(),
+  ) as DocumentAnalysis;
+
+  emitProgress(id, {
+    stage: 'building-pdf',
+    percent: 93,
+    message: 'Building Searchable PDF...',
+    fileIndex: total,
+    fileCount: total,
+  });
+
+  const options: PdfBuildOptions = {
+    jpeg_quality: pdfOptions?.jpeg_quality ?? 80,
+    enhance_paper: false,
+    filter_mode: 'original',
+    max_edge_px: pdfOptions?.max_edge_px ?? 2200,
+  };
+
+  const pdfBytes = wasm.wasm_build_searchable_pdf(pdfPages, options);
+  const fullText = allTexts.join('\n').trim();
+
+  const invoiceSearchParts = analysis.invoice
+    ? [
+        analysis.invoice.vendor_name ?? '',
+        analysis.invoice.tax_id ?? '',
+        analysis.invoice.invoice_number ?? '',
+        analysis.invoice.total_amount != null ? String(analysis.invoice.total_amount) : '',
+      ].join(' ')
+    : '';
+
+  const searchFolded = wasm.wasm_fold_search_text(
+    [analysis.suggested_filename, analysis.category, fullText, invoiceSearchParts].join(' '),
+  );
+
+  const pageCount = wasm.wasm_get_pdf_page_count(pdfBytes);
+
+  return {
+    pdfBytes,
+    thumbnailBytes: thumbnailBytes ?? new Uint8Array(0),
+    ocrBlocks: allPhraseBlocks,
+    ocrText: fullText,
+    analysis,
+    searchFolded,
+    pageCount,
+  };
+}
+
 async function processSingleImage(
   id: number,
   bytes: ArrayBuffer,
@@ -85,6 +256,18 @@ async function processSingleImage(
   const preprocessed = await preprocessImageForScan(bytes, mimeType);
   const wasm = await getWasm();
 
+  // Apply MagicColor filter before OCR so shadows are cleaned prior to recognition.
+  const filterMode: ScanFilterMode =
+    pdfOptions?.filter_mode ?? (pdfOptions?.enhance_paper === false ? 'original' : 'magic_color');
+  const cleanJpeg = wasm.wasm_warp_and_filter_image(
+    preprocessed.pdfImageBytes,
+    FULL_FRAME_CORNERS,
+    filterMode,
+    2200,
+    84,
+  );
+  const cleanPrepared = await makeOcrAndThumbFromCleanJpeg(cleanJpeg);
+
   emitProgress(id, {
     stage: 'ocr-loading',
     percent: 20,
@@ -92,11 +275,15 @@ async function processSingleImage(
   });
 
   const ocrResult = await ocrProvider.recognize(
-    preprocessed.ocrBlob,
-    preprocessed.ocrWidth,
-    preprocessed.ocrHeight,
+    cleanPrepared.ocrBlob,
+    cleanPrepared.ocrWidth,
+    cleanPrepared.ocrHeight,
     (evt) => {
-      if (evt.status.includes('loading') || evt.status.includes('initializing') || evt.status.includes('downloading')) {
+      if (
+        evt.status.includes('loading') ||
+        evt.status.includes('initializing') ||
+        evt.status.includes('downloading')
+      ) {
         emitProgress(id, {
           stage: 'ocr-loading',
           percent: 20 + Math.round(evt.progress * 30),
@@ -121,7 +308,7 @@ async function processSingleImage(
   });
 
   const analysis = wasm.wasm_analyze_document(
-    ocrResult.blocks,
+    ocrResult.lineBlocks,
     fallbackDate || todayIso(),
   ) as DocumentAnalysis;
 
@@ -132,15 +319,16 @@ async function processSingleImage(
   });
 
   const options: PdfBuildOptions = {
-    jpeg_quality: pdfOptions?.jpeg_quality ?? 78,
-    enhance_paper: pdfOptions?.enhance_paper ?? true,
-    max_edge_px: pdfOptions?.max_edge_px ?? 2000,
+    jpeg_quality: pdfOptions?.jpeg_quality ?? 80,
+    enhance_paper: false,
+    filter_mode: 'original',
+    max_edge_px: pdfOptions?.max_edge_px ?? 2200,
   };
 
   const pdfBytes = wasm.wasm_build_searchable_pdf(
     [
       {
-        image_bytes: preprocessed.pdfImageBytes,
+        image_bytes: cleanJpeg,
         ocr_blocks: ocrResult.blocks.filter((b) => Boolean(b.bbox)),
       },
     ],
@@ -157,19 +345,16 @@ async function processSingleImage(
     : '';
 
   const searchFolded = wasm.wasm_fold_search_text(
-    [
-      analysis.suggested_filename,
-      analysis.category,
-      ocrResult.fullText,
-      invoiceSearchParts,
-    ].join(' '),
+    [analysis.suggested_filename, analysis.category, ocrResult.fullText, invoiceSearchParts].join(
+      ' ',
+    ),
   );
 
   const pageCount = wasm.wasm_get_pdf_page_count(pdfBytes);
 
   return {
     pdfBytes,
-    thumbnailBytes: preprocessed.thumbnailBytes,
+    thumbnailBytes: cleanPrepared.thumbnailBytes,
     ocrBlocks: ocrResult.blocks,
     ocrText: ocrResult.fullText,
     analysis,
@@ -182,6 +367,57 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const { id, type, payload } = event.data;
   try {
     switch (type) {
+      case 'detectQuad': {
+        const wasm = await getWasm();
+        const normalized = await normalizeImageOrientation(
+          payload.imageBuffer as ArrayBuffer,
+          (payload.mimeType as string) || 'image/jpeg',
+          960,
+          'image/jpeg',
+          0.85,
+        );
+        const quad = wasm.wasm_detect_document_quad(normalized.bytes) as DocumentQuad;
+        self.postMessage({ id, ok: true, result: quad } satisfies WorkerResponse);
+        return;
+      }
+
+      case 'previewWarpFilter': {
+        const wasm = await getWasm();
+        const bytes = new Uint8Array(payload.imageBuffer as ArrayBuffer);
+        const corners = payload.corners as [QuadPoint, QuadPoint, QuadPoint, QuadPoint];
+        const filterMode = (payload.filterMode as ScanFilterMode) || 'magic_color';
+        const maxEdgePx = (payload.maxEdgePx as number | undefined) ?? 1100;
+        const previewBytes = wasm.wasm_warp_and_filter_image(
+          bytes,
+          corners,
+          filterMode,
+          maxEdgePx,
+          82,
+        );
+        self.postMessage(
+          { id, ok: true, result: previewBytes } satisfies WorkerResponse,
+          { transfer: [previewBytes.buffer] },
+        );
+        return;
+      }
+
+      case 'scanPages': {
+        const pages = payload.pages as ScanPageInputConfig[];
+        const result = await processMultiplePages(
+          id,
+          pages,
+          payload.fallbackDate as string | undefined,
+          payload.pdfOptions as Partial<PdfBuildOptions> | undefined,
+        );
+        self.postMessage(
+          { id, ok: true, result } satisfies WorkerResponse,
+          {
+            transfer: [result.pdfBytes.buffer, result.thumbnailBytes.buffer],
+          },
+        );
+        return;
+      }
+
       case 'scanImage': {
         const result = await processSingleImage(
           id,
@@ -238,7 +474,6 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         const searchFolded = wasm.wasm_fold_search_text(
           `${(payload.filename as string) ?? ''} ${(payload.category as DocCategory) ?? ''} ${fullText}`,
         );
-        // Re-detect remaining PII from embedded blocks so UI updates accurately.
         const remainingPii: PiiMatch[] = [];
         for (let p = 1; p <= pageCount; p++) {
           const blocks = wasm.wasm_extract_pdf_page_blocks(redactedPdf, p) as OcrBlock[];

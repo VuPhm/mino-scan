@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Copy,
   Download,
   FilePlus2,
   FileSpreadsheet,
@@ -23,6 +24,7 @@ import type {
   AppLang,
   BBox,
   Currency,
+  OcrBlock,
   ParsedInvoice,
   StoredDocument,
 } from '../engine/types';
@@ -31,7 +33,7 @@ import { extractInvoiceWithGeminiByok, getSavedGeminiApiKey } from '../engine/ai
 import { getBinaryBlob, putBinaryBlob } from '../storage/opfsStore';
 import { getInvoice, upsertDocumentRecord, upsertInvoiceRecord } from '../storage/db';
 import { CATEGORY_LABELS, PII_LABELS, TEXT } from '../i18n';
-import { downloadBytes, formatBytes, formatMoney, shareOrDownloadPdf } from '../utils';
+import { copyTextToClipboard, downloadBytes, formatBytes, formatMoney, shareOrDownloadPdf } from '../utils';
 
 interface DocumentDetailProps {
   lang: AppLang;
@@ -54,8 +56,10 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
   const [pageCount, setPageCount] = useState(doc.pageCount || 1);
   const [pageImageUrl, setPageImageUrl] = useState<string | null>(null);
   const [pageJpegBytes, setPageJpegBytes] = useState<Uint8Array | null>(null);
-  const [pageRotation, setPageRotation] = useState(0);
+  const [pageBlocks, setPageBlocks] = useState<OcrBlock[]>([]);
   const [pageText, setPageText] = useState('');
+  const [copiedText, setCopiedText] = useState(false);
+  const [imgStageHeight, setImgStageHeight] = useState(0);
   const [showTextLayer, setShowTextLayer] = useState(false);
 
   const [activeChip, setActiveChip] = useState<'redact' | 'invoice'>(
@@ -131,13 +135,15 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
     };
   }, [doc.id, doc.ocrText]);
 
-  // Render preview image & text layer for active page
+  // Render preview image, OCR phrase blocks & text layer for active page
   const loadPageAssets = useCallback(async (bytes: Uint8Array, pageNum: number) => {
-    const [images, text] = await Promise.all([
+    const [images, text, blocks] = await Promise.all([
       scanWorkerClient.extractPageImages(bytes, pageNum),
       scanWorkerClient.extractPageText(bytes, pageNum),
+      scanWorkerClient.extractPageBlocks(bytes, pageNum),
     ]);
     setPageText(text);
+    setPageBlocks(blocks);
     if (images.length > 0) {
       const first = images[0];
       setPageJpegBytes(first);
@@ -150,7 +156,23 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
       setPageJpegBytes(null);
       setPageImageUrl(null);
     }
+    return blocks;
   }, []);
+
+  // Track rendered container height so the transparent text layer scales cleanly
+  useEffect(() => {
+    const el = imgContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.height > 0) {
+          setImgStageHeight(entry.contentRect.height);
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [pageImageUrl]);
 
   useEffect(() => {
     if (!pdfBytes) return;
@@ -263,19 +285,32 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
     try {
       const rotated = await scanWorkerClient.rotatePage(pdfBytes, currentPage, 90);
       await putBinaryBlob(doc.pdfKey, rotated);
+      const blocks = await loadPageAssets(rotated, currentPage);
+      const remainingPii = await scanWorkerClient.detectPii(blocks);
       const updatedDoc: StoredDocument = {
         ...doc,
         fileSizeBytes: rotated.byteLength,
+        piiMatches: remainingPii,
         updatedAt: new Date().toISOString(),
       };
       await upsertDocumentRecord(updatedDoc);
       setPdfBytes(rotated);
-      setPageRotation((r) => (r + 90) % 360);
+      setSelectedPiiIdx(new Set(remainingPii.map((_, idx) => idx)));
       onUpdated(updatedDoc);
     } catch (err) {
       setStatusBanner({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusyPageOp(false);
+    }
+  };
+
+  const handleCopyText = async () => {
+    const textToCopy = (pageText || doc.ocrText || '').trim();
+    if (!textToCopy) return;
+    const ok = await copyTextToClipboard(textToCopy);
+    if (ok) {
+      setCopiedText(true);
+      setTimeout(() => setCopiedText(false), 2000);
     }
   };
 
@@ -336,15 +371,27 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
     setStatusBanner(null);
     try {
       const boosted = await extractInvoiceWithGeminiByok(pageJpegBytes, pageText || doc.ocrText, key);
-      setInvoiceForm(boosted);
-      await upsertInvoiceRecord(doc.id, doc.filename, boosted);
-      onUpdated({
+      setInvoiceForm(boosted.invoice);
+      await upsertInvoiceRecord(doc.id, doc.filename, boosted.invoice);
+      const updatedOcrText = boosted.full_text ?? doc.ocrText;
+      let updatedFolded = doc.searchFolded;
+      if (boosted.full_text) {
+        setPageText(boosted.full_text);
+        updatedFolded = await scanWorkerClient.foldSearchText(
+          `${doc.filename} ${doc.category} ${boosted.full_text}`,
+        );
+      }
+      const updatedDoc: StoredDocument = {
         ...doc,
+        ocrText: updatedOcrText,
+        searchFolded: updatedFolded,
         hasInvoice: true,
-        invoiceTotal: boosted.total_amount ?? null,
-        invoiceCurrency: boosted.currency,
+        invoiceTotal: boosted.invoice.total_amount ?? null,
+        invoiceCurrency: boosted.invoice.currency,
         updatedAt: new Date().toISOString(),
-      });
+      };
+      await upsertDocumentRecord(updatedDoc, boosted.invoice);
+      onUpdated(updatedDoc);
       setStatusBanner({ kind: 'success', text: t.aiBoostDone });
     } catch (err) {
       setStatusBanner({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
@@ -528,7 +575,20 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={handleCopyText}
+                  disabled={!(pageText || doc.ocrText).trim()}
+                  data-testid="copy-text-btn"
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-40 ${
+                    copiedText
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                  }`}
+                >
+                  {copiedText ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedText ? t.copiedText : t.copyText}
+                </button>
                 <button
                   onClick={handleRotate}
                   disabled={busyPageOp || !pdfBytes}
@@ -566,14 +626,53 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
                   className={`relative mx-auto w-fit max-w-full overflow-hidden rounded-lg shadow-sm ${
                     drawMode ? 'redaction-canvas-surface cursor-crosshair' : ''
                   }`}
-                  style={{ transform: `rotate(${pageRotation}deg)` }}
                 >
                   <img
                     src={pageImageUrl}
                     alt={doc.filename}
                     draggable={false}
+                    onLoad={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      if (rect.height > 0) setImgStageHeight(rect.height);
+                    }}
                     className="block max-h-[68vh] w-auto select-none"
                   />
+
+                  {/* Transparent Selectable Text Layer over rendered page */}
+                  {pageBlocks.length > 0 && (
+                    <div
+                      data-testid="selectable-text-layer"
+                      className={`absolute inset-0 overflow-hidden ${
+                        drawMode ? 'pointer-events-none select-none' : 'pointer-events-auto select-text'
+                      }`}
+                    >
+                      {pageBlocks.map((blk, idx) => {
+                        const b = blk.bbox;
+                        if (!b || !blk.text) return null;
+                        const fontPx =
+                          imgStageHeight > 0
+                            ? Math.max(8, Math.round(b.height * imgStageHeight * 0.85))
+                            : 12;
+                        return (
+                          <span
+                            key={`txt-${idx}`}
+                            className="absolute block overflow-hidden whitespace-nowrap text-transparent selection:bg-indigo-500/35 selection:text-transparent"
+                            style={{
+                              left: `${b.x * 100}%`,
+                              top: `${b.y * 100}%`,
+                              width: `${b.width * 100}%`,
+                              height: `${b.height * 100}%`,
+                              fontSize: `${fontPx}px`,
+                              lineHeight: 1,
+                              cursor: drawMode ? 'crosshair' : 'text',
+                            }}
+                          >
+                            {blk.text}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {/* Auto-detected PII boxes */}
                   {activeChip === 'redact' &&

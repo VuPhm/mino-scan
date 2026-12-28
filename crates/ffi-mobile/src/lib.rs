@@ -289,6 +289,7 @@ impl From<FfiPdfOptions> for PdfBuildOptions {
             jpeg_quality: o.jpeg_quality,
             enhance_paper: o.enhance_paper,
             max_edge_px: o.max_edge_px,
+            filter_mode: None,
         }
     }
 }

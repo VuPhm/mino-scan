@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 core-intel = { path = "../core-intel" }
 core-pdf = { path = "../core-pdf" }
+image.workspace = true
 js-sys = "0.3"
 lopdf.workspace = true
 serde.workspace = true
@@ -17,6 +18,3 @@ serde_bytes = "0.11"
 serde_json.workspace = true
 serde-wasm-bindgen = "0.6"
 wasm-bindgen = "=0.2.131"
-
-[dev-dependencies]
-image.workspace = true

@@ -54,10 +54,33 @@ export interface DocumentAnalysis {
   invoice?: ParsedInvoice | null;
 }
 
+export type ScanFilterMode = 'magic_color' | 'original' | 'bw';
+
+export interface QuadPoint {
+  x: number;
+  y: number;
+}
+
+export interface DocumentQuad {
+  top_left: QuadPoint;
+  top_right: QuadPoint;
+  bottom_right: QuadPoint;
+  bottom_left: QuadPoint;
+  confidence: number;
+}
+
+export interface ScanPageInputConfig {
+  buffer: ArrayBuffer;
+  mimeType: string;
+  corners: [QuadPoint, QuadPoint, QuadPoint, QuadPoint];
+  filterMode: ScanFilterMode;
+}
+
 export interface PdfBuildOptions {
   jpeg_quality: number;
   enhance_paper: boolean;
   max_edge_px?: number | null;
+  filter_mode?: ScanFilterMode;
 }
 
 export interface PageRedaction {
@@ -93,7 +116,7 @@ export interface StoredInvoice {
 }
 
 export interface ScanProgress {
-  stage: 'ram-guard' | 'ocr-loading' | 'ocr-recognizing' | 'analyzing' | 'building-pdf' | 'saving' | 'done';
+  stage: 'ram-guard' | 'warping' | 'ocr-loading' | 'ocr-recognizing' | 'analyzing' | 'building-pdf' | 'saving' | 'done';
   percent: number;
   message: string;
   fileIndex?: number;
