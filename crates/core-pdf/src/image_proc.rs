@@ -6,15 +6,21 @@ use image::{DynamicImage, GenericImageView, Rgb, RgbImage};
 
 use crate::types::{PdfBBox, PdfError, ScanFilterMode};
 
+const MIN_PAPER_LUMA: f32 = 90.0;
+const EDGE_LUMA: f32 = 25.0;
+
+fn luma([r, g, b]: [f32; 3]) -> f32 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
 fn estimate_local_illumination(rgb: &RgbImage) -> (usize, usize, Vec<[f32; 3]>) {
     let (w, h) = rgb.dimensions();
     let max_dim = w.max(h).max(1) as f32;
     let gw = ((w as f32 / max_dim) * 48.0).round().clamp(12.0, 48.0) as usize;
     let gh = ((h as f32 / max_dim) * 48.0).round().clamp(12.0, 48.0) as usize;
 
-    let mut grid = vec![[245.0f32; 3]; gw * gh];
-    let mut cell_all: Vec<(f32, [f32; 3])> = Vec::new();
-    let mut cell_neutral: Vec<(f32, [f32; 3])> = Vec::new();
+    let mut grid = vec![[0.0f32; 3]; gw * gh];
+    let mut samples: Vec<(f32, [f32; 3])> = Vec::new();
 
     for gy in 0..gh {
         let y0 = ((gy as u64 * h as u64) / gh as u64) as u32;
@@ -27,8 +33,7 @@ fn estimate_local_illumination(rgb: &RgbImage) -> (usize, usize, Vec<[f32; 3]>) 
                 .max(x0 + 1)
                 .min(w);
 
-            cell_all.clear();
-            cell_neutral.clear();
+            samples.clear();
 
             // Subsample large cells for speed while keeping accurate background estimation.
             let step_y = ((y1 - y0) / 16).max(1);
@@ -42,24 +47,17 @@ fn estimate_local_illumination(rgb: &RgbImage) -> (usize, usize, Vec<[f32; 3]>) 
                     let rf = r as f32;
                     let gf = g as f32;
                     let bf = b as f32;
-                    let luma = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+                    let luma = luma([rf, gf, bf]);
                     let max_c = r.max(g).max(b);
                     let min_c = r.min(g).min(b);
                     let chroma = max_c.saturating_sub(min_c);
-                    cell_all.push((luma, [rf, gf, bf]));
-                    if chroma < 32 {
-                        cell_neutral.push((luma, [rf, gf, bf]));
+                    if chroma < 32 && luma >= MIN_PAPER_LUMA {
+                        samples.push((luma, [rf, gf, bf]));
                     }
                     x += step_x;
                 }
                 y += step_y;
             }
-
-            let samples = if !cell_neutral.is_empty() {
-                &mut cell_neutral
-            } else {
-                &mut cell_all
-            };
 
             if !samples.is_empty() {
                 samples.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -78,7 +76,7 @@ fn estimate_local_illumination(rgb: &RgbImage) -> (usize, usize, Vec<[f32; 3]>) 
         }
     }
 
-    // 1 pass of 3x3 max-luma dilation to bridge large dark blocks or stamps.
+    // Only fill cells with no paper samples. Never overwrite measured shadow levels.
     let mut dilated = grid.clone();
     for gy in 0..gh {
         let y0 = gy.saturating_sub(1);
@@ -86,12 +84,16 @@ fn estimate_local_illumination(rgb: &RgbImage) -> (usize, usize, Vec<[f32; 3]>) 
         for gx in 0..gw {
             let x0 = gx.saturating_sub(1);
             let x1 = (gx + 1).min(gw - 1);
-            let mut best = grid[gy * gw + gx];
-            let mut best_luma = 0.299 * best[0] + 0.587 * best[1] + 0.114 * best[2];
+            if grid[gy * gw + gx] != [0.0; 3] {
+                continue;
+            }
+            // If the entire neighborhood is ink, use a nominal white background.
+            let mut best = [245.0; 3];
+            let mut best_luma = 0.0;
             for ny in y0..=y1 {
                 for nx in x0..=x1 {
                     let c = grid[ny * gw + nx];
-                    let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+                    let l = luma(c);
                     if l > best_luma {
                         best_luma = l;
                         best = c;
@@ -102,7 +104,7 @@ fn estimate_local_illumination(rgb: &RgbImage) -> (usize, usize, Vec<[f32; 3]>) 
         }
     }
 
-    // 2 passes of 3x3 box blur for smooth illumination map.
+    // Smooth within each lighting region, excluding neighbors across a shadow edge.
     let mut cur = dilated;
     let mut next = vec![[0.0f32; 3]; gw * gh];
     for _ in 0..2 {
@@ -115,10 +117,14 @@ fn estimate_local_illumination(rgb: &RgbImage) -> (usize, usize, Vec<[f32; 3]>) 
                 let mut sr = 0.0f32;
                 let mut sg = 0.0f32;
                 let mut sb = 0.0f32;
+                let center = luma(cur[gy * gw + gx]);
                 let mut cnt = 0.0f32;
                 for ny in y0..=y1 {
                     for nx in x0..=x1 {
                         let c = cur[ny * gw + nx];
+                        if (luma(c) - center).abs() > EDGE_LUMA {
+                            continue;
+                        }
                         sr += c[0];
                         sg += c[1];
                         sb += c[2];
@@ -136,9 +142,16 @@ fn estimate_local_illumination(rgb: &RgbImage) -> (usize, usize, Vec<[f32; 3]>) 
 }
 
 #[inline]
-fn sample_grid_bilinear(gw: usize, gh: usize, grid: &[[f32; 3]], u: f32, v: f32) -> [f32; 3] {
-    let gx = (u * (gw - 1) as f32).clamp(0.0, (gw - 1) as f32);
-    let gy = (v * (gh - 1) as f32).clamp(0.0, (gh - 1) as f32);
+fn sample_grid_bilinear(
+    gw: usize,
+    gh: usize,
+    grid: &[[f32; 3]],
+    u: f32,
+    v: f32,
+    pixel: [u8; 3],
+) -> [f32; 3] {
+    let gx = (u * gw as f32 - 0.5).clamp(0.0, (gw - 1) as f32);
+    let gy = (v * gh as f32 - 0.5).clamp(0.0, (gh - 1) as f32);
     let x0 = gx.floor() as usize;
     let y0 = gy.floor() as usize;
     let x1 = (x0 + 1).min(gw - 1);
@@ -156,11 +169,36 @@ fn sample_grid_bilinear(gw: usize, gh: usize, grid: &[[f32; 3]], u: f32, v: f32)
     let w01 = (1.0 - dx) * dy;
     let w11 = dx * dy;
 
-    [
+    let interpolated = [
         c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
         c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
         c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
-    ]
+    ];
+
+    // Interpolation can still straddle a step, especially in mixed diagonal cells.
+    // Only correct neutral pixels corroborated by a nearby paper estimate.
+    let [r, g, b] = pixel;
+    if r.max(g).max(b) - r.min(g).min(b) < 32 {
+        let level = luma(pixel.map(f32::from));
+        if level >= MIN_PAPER_LUMA && luma(interpolated) - level > EDGE_LUMA {
+            let x = gx.round() as usize;
+            let y = gy.round() as usize;
+            let mut best = interpolated;
+            let mut distance = EDGE_LUMA;
+            for ny in y.saturating_sub(1)..=(y + 1).min(gh - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(gw - 1) {
+                    let candidate = grid[ny * gw + nx];
+                    let delta = (luma(candidate) - level).abs();
+                    if delta < distance {
+                        best = candidate;
+                        distance = delta;
+                    }
+                }
+            }
+            return best;
+        }
+    }
+    interpolated
 }
 
 fn apply_unsharp_mask_selective(rgb: &mut RgbImage, amount: f32) {
@@ -219,15 +257,15 @@ pub fn apply_scan_filter(img: &DynamicImage, mode: ScanFilterMode) -> DynamicIma
     }
 
     let (gw, gh, grid) = estimate_local_illumination(&rgb);
-    let inv_w = if w > 1 { 1.0 / (w - 1) as f32 } else { 0.0 };
-    let inv_h = if h > 1 { 1.0 / (h - 1) as f32 } else { 0.0 };
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
 
     for y in 0..h {
-        let vf = y as f32 * inv_h;
+        let vf = (y as f32 + 0.5) * inv_h;
         for x in 0..w {
-            let uf = x as f32 * inv_w;
-            let bg = sample_grid_bilinear(gw, gh, &grid, uf, vf);
+            let uf = (x as f32 + 0.5) * inv_w;
             let [r, g, b] = rgb.get_pixel(x, y).0;
+            let bg = sample_grid_bilinear(gw, gh, &grid, uf, vf, [r, g, b]);
 
             let nr = ((r as f32 / bg[0].max(45.0)) * 255.0).clamp(0.0, 255.0);
             let ng = ((g as f32 / bg[1].max(45.0)) * 255.0).clamp(0.0, 255.0);
@@ -344,4 +382,38 @@ pub fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, PdfError>
         image::ExtendedColorType::Rgb8,
     )?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magic_color_whitens_sharp_shadow_edges_and_preserves_ink() {
+        for diagonal in [false, true] {
+            let boundary = |y: u32| if diagonal { 360 + y / 2 } else { 480 };
+            let page = RgbImage::from_fn(960, 480, |x, y| {
+                Rgb(match (x, y) {
+                    (680..=699, 200..=239) => [30, 30, 30],
+                    (740..=779, 200..=239) => [180, 35, 30],
+                    _ if x < boundary(y) => [245, 245, 242],
+                    _ => [150, 150, 145],
+                })
+            });
+            let out = enhance_document_image(&DynamicImage::ImageRgb8(page)).into_rgb8();
+            for y in 0..out.height() {
+                for offset in 4..=10 {
+                    let x = boundary(y) + offset;
+                    let pixel = out.get_pixel(x, y).0;
+                    assert!(
+                        pixel.iter().all(|&c| c >= 240),
+                        "diagonal={diagonal}, ({x}, {y}): {pixel:?}"
+                    );
+                }
+            }
+            assert!(out.get_pixel(690, 220).0.iter().all(|&c| c <= 50));
+            let [r, g, b] = out.get_pixel(760, 220).0.map(u16::from);
+            assert!(r > g + 80 && r > b + 80);
+        }
+    }
 }

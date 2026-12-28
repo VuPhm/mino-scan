@@ -148,6 +148,52 @@ Ngày cấp: 20/08/2024";
     }
 
     #[test]
+    fn parses_ocr_amounts_with_missing_first_separator() {
+        for currency in [Currency::Vnd, Currency::Eur, Currency::Unknown] {
+            assert_eq!(parse_money_amount("1250.000", currency), Some(1_250_000.0));
+            assert_eq!(parse_money_amount("1136.364", currency), Some(1_136_364.0));
+        }
+        assert_eq!(parse_money_amount("1250.000", Currency::Usd), Some(1250.0));
+        let inv = parse_invoice("Tổng cộng tiền thanh toán: 1250.000 đ");
+        assert_eq!(inv.total_amount, Some(1_250_000.0));
+    }
+
+    #[test]
+    fn parses_invoice_number_and_split_ocr_lines() {
+        let inv = parse_invoice(
+            "Mẫu số: 001\nSố hóa đơn: 00045821\nCộng tiền hàng:\n1136.364 đ\n\
+             Tiền thuế GTGT (10%):\n113.636 đ\nTổng cộng tiền thanh toán:\n1250.000 đ",
+        );
+        assert_eq!(inv.invoice_number.as_deref(), Some("00045821"));
+        assert_eq!(inv.subtotal, Some(1_136_364.0));
+        assert_eq!(inv.vat_amount, Some(113_636.0));
+        assert_eq!(inv.vat_rate, Some(10.0));
+        let total = parse_invoice("Tổng cộng tiền thanh toán:\n1250.000 đ");
+        assert_eq!(total.total_amount, Some(1_250_000.0));
+        let missing = parse_invoice("Subtotal:\nTotal: $1,250.00");
+        assert_eq!(missing.subtotal, None);
+    }
+
+    #[test]
+    fn recognizes_landlines_even_with_bank_context() {
+        for line in [
+            "Điện thoại: 024 7300 2222",
+            "Vietcombank | Điện thoại: 024 7300 2222",
+            "STK: 123456789 | SĐT: 024 7300 2222",
+            "024 7300 2222 | Vietcombank",
+            "MST: 0101778163 | Điện thoại: 024 7300 2222",
+        ] {
+            let matches = detect_pii_in_text(line);
+            let kinds: Vec<_> = matches
+                .iter()
+                .filter(|m| m.value == "024 7300 2222")
+                .map(|m| &m.kind)
+                .collect();
+            assert_eq!(kinds, [&PiiKind::Phone], "{line}");
+        }
+    }
+
+    #[test]
     fn parses_english_usd_invoice() {
         let spans = vec![OcrSpan::plain(EN_INVOICE)];
         let analysis = analyze_document(&spans, "2026-12-28");

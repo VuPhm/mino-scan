@@ -7,6 +7,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const basePath = process.env.VITE_BASE_PATH || '/';
 const certDir = path.resolve(__dirname, '../../.certs');
 const certPath = path.join(certDir, 'dev.crt');
 const keyPath = path.join(certDir, 'dev.key');
@@ -14,6 +15,7 @@ const useHttps =
   process.env.VITE_HTTPS === '1' && fs.existsSync(certPath) && fs.existsSync(keyPath);
 
 export default defineConfig({
+  base: basePath,
   plugins: [
     react(),
     tailwindcss(),
@@ -28,8 +30,8 @@ export default defineConfig({
         background_color: '#f8fafc',
         display: 'standalone',
         orientation: 'portrait-primary',
-        start_url: '/',
-        scope: '/',
+        start_url: basePath,
+        scope: basePath,
         icons: [
           {
             src: 'pwa-192x192.png',

@@ -575,34 +575,34 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="grid w-full grid-cols-[auto_auto_auto] gap-1.5 sm:flex sm:w-auto sm:flex-wrap">
                 <button
                   onClick={handleCopyText}
                   disabled={!(pageText || doc.ocrText).trim()}
                   data-testid="copy-text-btn"
-                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-40 ${
+                  className={`inline-flex min-h-10 items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 sm:px-2.5 text-xs font-medium transition disabled:opacity-40 ${
                     copiedText
                       ? 'bg-emerald-100 text-emerald-800'
                       : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
                   }`}
                 >
-                  {copiedText ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedText ? <Check className="h-3.5 w-3.5 shrink-0" /> : <Copy className="h-3.5 w-3.5 shrink-0" />}
                   {copiedText ? t.copiedText : t.copyText}
                 </button>
                 <button
                   onClick={handleRotate}
                   disabled={busyPageOp || !pdfBytes}
-                  className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+                  className="inline-flex min-h-10 items-center justify-center gap-1 rounded-lg bg-slate-100 px-1.5 py-1.5 sm:px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
                 >
-                  <RotateCw className="h-3.5 w-3.5" />
+                  <RotateCw className="h-3.5 w-3.5 shrink-0" />
                   {t.rotate90}
                 </button>
                 <button
                   onClick={() => addPageInputRef.current?.click()}
                   disabled={busyPageOp || !pdfBytes}
-                  className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+                  className="inline-flex min-h-10 items-center justify-center gap-1 rounded-lg bg-slate-100 px-1.5 py-1.5 sm:px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
                 >
-                  <FilePlus2 className="h-3.5 w-3.5" />
+                  <FilePlus2 className="h-3.5 w-3.5 shrink-0" />
                   {t.addPage}
                 </button>
                 <input
@@ -614,6 +614,10 @@ export const DocumentDetail: React.FC<DocumentDetailProps> = ({
                 />
               </div>
             </div>
+
+            {pageBlocks.length > 0 && !drawMode && (
+              <p className="mb-3 text-xs leading-relaxed text-slate-500">{t.copyHint}</p>
+            )}
 
             {/* Image + Normalized Bounding Box Overlay */}
             <div className="overflow-hidden rounded-xl bg-slate-100 p-2">

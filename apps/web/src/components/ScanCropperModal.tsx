@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -38,6 +38,7 @@ const FULL_FRAME: [QuadPoint, QuadPoint, QuadPoint, QuadPoint] = [
   { x: 0, y: 1 },
 ];
 
+const LOUPE_SIZE = 112;
 const MAX_PREP_EDGE = 2200;
 
 function orderCorners(pts: [QuadPoint, QuadPoint, QuadPoint, QuadPoint]): [QuadPoint, QuadPoint, QuadPoint, QuadPoint] {
@@ -298,7 +299,7 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
   }, []);
 
   // Draw Magnifier Loupe when dragging a corner
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (draggingCorner === null || !activePage || !imgRef.current || !loupeCanvasRef.current) {
       return;
     }
@@ -308,7 +309,9 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
     if (!ctx || !img.complete || img.naturalWidth === 0) return;
 
     const pt = activePage.corners[draggingCorner];
-    const size = canvas.width;
+    const size = LOUPE_SIZE;
+    const scale = canvas.width / size;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
     const zoom = 2.5;
     const natW = img.naturalWidth;
     const natH = img.naturalHeight;
@@ -370,14 +373,9 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
       }),
     );
 
-    const loupeSize = 112;
-    const offsetAbove = 96;
-    const clampedX = Math.max(loupeSize / 2 + 8, Math.min(window.innerWidth - loupeSize / 2 - 8, clientX));
-    const clampedY =
-      clientY - offsetAbove > loupeSize / 2 + 8
-        ? clientY - offsetAbove
-        : Math.min(window.innerHeight - loupeSize / 2 - 8, clientY + offsetAbove);
-    setLoupeScreenPos({ x: clampedX, y: clampedY });
+    const offset = 96;
+    const fitsAbove = clientY - offset >= LOUPE_SIZE / 2 + 8;
+    setLoupeScreenPos({ x: clientX, y: clientY + (fitsAbove ? -offset : offset) });
   };
 
   const handleCornerPointerDown = (e: React.PointerEvent<HTMLDivElement>, cornerIdx: number) => {
@@ -484,11 +482,11 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-slate-950 text-white pt-safe pb-safe"
+      className="fixed inset-0 z-50 flex h-[100dvh] flex-col overflow-hidden bg-slate-950 text-white pt-safe pb-safe"
       data-testid="scan-cropper-modal"
     >
       {/* Top Bar */}
-      <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
         <button
           onClick={onCancel}
           className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-slate-200 hover:bg-white/20"
@@ -530,7 +528,7 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
       </div>
 
       {/* Mode Tabs */}
-      <div className="flex items-center justify-center gap-2 border-b border-white/10 px-4 py-2.5">
+      <div className="flex shrink-0 items-center justify-center gap-2 border-b border-white/10 px-4 py-2.5">
         <button
           onClick={() => setActiveTab('crop')}
           data-testid="cropper-tab-crop"
@@ -559,7 +557,7 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
 
       {/* Multi-page Queue Strip */}
       {pages.length > 1 && (
-        <div className="flex items-center gap-2 overflow-x-auto border-b border-white/10 bg-slate-900/60 px-4 py-2">
+        <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-white/10 bg-slate-900/60 px-4 py-2">
           <button
             onClick={() => setActiveIndex((i) => Math.max(0, i - 1))}
             disabled={activeIndex === 0}
@@ -606,14 +604,14 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
       )}
 
       {/* Main Canvas Stage */}
-      <div className="relative flex flex-1 items-center justify-center overflow-hidden p-4">
+      <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-6 pt-2 pb-6">
         {preparing || !activePage ? (
           <div className="flex flex-col items-center gap-3 text-slate-400">
             <Loader2 className="h-8 w-8 animate-spin text-indigo-400" />
             <span className="text-xs">{t.processing}</span>
           </div>
         ) : activeTab === 'crop' ? (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2">
+          <div className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-6">
             {/* Status pill */}
             <div className="text-center text-[11px] text-slate-300">
               {activePage.detecting ? (
@@ -634,86 +632,91 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
             </div>
 
             {/* Interactive Image + Quad Overlay */}
-            <div
-              ref={stageRef}
-              className="relative max-h-[60vh] max-w-full select-none"
-              style={{ touchAction: 'none' }}
-            >
-              <img
-                ref={imgRef}
-                src={activePage.previewUrl}
-                alt=""
-                draggable={false}
-                className="block max-h-[60vh] w-auto max-w-full rounded-lg object-contain shadow-2xl"
-              />
-
-              {/* Dark exterior mask + crisp quad outline */}
-              <svg
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                className="pointer-events-none absolute inset-0 h-full w-full rounded-lg"
+            <div className="flex min-h-0 w-full flex-1 items-center justify-center [container-type:size]">
+              <div
+                ref={stageRef}
+                className="relative touch-none select-none"
+                style={{
+                  width: `min(100%, calc(100cqh * ${activePage.width / activePage.height}))`,
+                  aspectRatio: `${activePage.width} / ${activePage.height}`,
+                }}
               >
-                <defs>
-                  <mask id="minoscan-crop-mask">
-                    <rect x="0" y="0" width="100" height="100" fill="white" />
-                    <polygon points={polyPointsAttr} fill="black" />
-                  </mask>
-                </defs>
-                <rect
-                  x="0"
-                  y="0"
-                  width="100"
-                  height="100"
-                  fill="rgba(2, 6, 23, 0.58)"
-                  mask="url(#minoscan-crop-mask)"
+                <img
+                  ref={imgRef}
+                  src={activePage.previewUrl}
+                  alt=""
+                  draggable={false}
+                  className="block h-full w-full rounded-lg shadow-2xl"
                 />
-                <polygon
-                  points={polyPointsAttr}
-                  fill="none"
-                  stroke="#6366f1"
-                  strokeWidth="0.7"
-                  vectorEffect="non-scaling-stroke"
-                />
-                <polygon
-                  points={polyPointsAttr}
-                  fill="none"
-                  stroke="#ffffff"
-                  strokeWidth="0.35"
-                  strokeDasharray="2 1.5"
-                  vectorEffect="non-scaling-stroke"
-                />
-              </svg>
 
-              {/* 4 draggable corner handles (44x44px touch target) */}
-              {corners.map((pt, idx) => (
-                <div
-                  key={idx}
-                  data-testid={`crop-handle-${idx}`}
-                  onPointerDown={(e) => handleCornerPointerDown(e, idx)}
-                  onPointerMove={(e) => handleCornerPointerMove(e, idx)}
-                  onPointerUp={handleCornerPointerUp}
-                  onPointerCancel={handleCornerPointerUp}
-                  style={{
-                    left: `${pt.x * 100}%`,
-                    top: `${pt.y * 100}%`,
-                    transform: 'translate(-50%, -50%)',
-                    touchAction: 'none',
-                  }}
-                  className="absolute flex h-11 w-11 cursor-grab items-center justify-center active:cursor-grabbing"
+                {/* Dark exterior mask + crisp quad outline */}
+                <svg
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  className="pointer-events-none absolute inset-0 h-full w-full rounded-lg"
                 >
-                  <span
-                    className={`block h-6 w-6 rounded-full border-2 border-white shadow-lg transition ${
-                      draggingCorner === idx
-                        ? 'scale-125 bg-indigo-500 ring-4 ring-indigo-500/40'
-                        : 'bg-indigo-600'
-                    }`}
+                  <defs>
+                    <mask id="minoscan-crop-mask">
+                      <rect x="0" y="0" width="100" height="100" fill="white" />
+                      <polygon points={polyPointsAttr} fill="black" />
+                    </mask>
+                  </defs>
+                  <rect
+                    x="0"
+                    y="0"
+                    width="100"
+                    height="100"
+                    fill="rgba(2, 6, 23, 0.58)"
+                    mask="url(#minoscan-crop-mask)"
                   />
-                </div>
-              ))}
+                  <polygon
+                    points={polyPointsAttr}
+                    fill="none"
+                    stroke="#6366f1"
+                    strokeWidth="0.7"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <polygon
+                    points={polyPointsAttr}
+                    fill="none"
+                    stroke="#ffffff"
+                    strokeWidth="0.35"
+                    strokeDasharray="2 1.5"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </svg>
+
+                {/* 4 draggable corner handles (44x44px touch target) */}
+                {corners.map((pt, idx) => (
+                  <div
+                    key={idx}
+                    data-testid={`crop-handle-${idx}`}
+                    onPointerDown={(e) => handleCornerPointerDown(e, idx)}
+                    onPointerMove={(e) => handleCornerPointerMove(e, idx)}
+                    onPointerUp={handleCornerPointerUp}
+                    onPointerCancel={handleCornerPointerUp}
+                    style={{
+                      left: `${pt.x * 100}%`,
+                      top: `${pt.y * 100}%`,
+                      transform: 'translate(-50%, -50%)',
+                      touchAction: 'none',
+                    }}
+                    className="absolute flex h-11 w-11 cursor-grab items-center justify-center active:cursor-grabbing"
+                  >
+                    <span
+                      className={`block h-6 w-6 rounded-full border-2 border-white shadow-lg transition ${
+                        draggingCorner === idx
+                          ? 'scale-125 bg-indigo-500 ring-4 ring-indigo-500/40'
+                          : 'bg-indigo-600'
+                      }`}
+                    />
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2">
+          <div className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2">
             {previewLoading ? (
               <div className="flex flex-col items-center gap-2 text-slate-300">
                 <Loader2 className="h-8 w-8 animate-spin text-indigo-400" />
@@ -728,7 +731,7 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
                 src={previewUrl}
                 alt="Preview"
                 data-testid="cropper-preview-image"
-                className="block max-h-[60vh] w-auto max-w-full rounded-lg bg-white object-contain shadow-2xl"
+                className="block min-h-0 max-h-full w-auto max-w-full rounded-lg bg-white object-contain shadow-2xl"
               />
             ) : null}
           </div>
@@ -738,19 +741,19 @@ export const ScanCropperModal: React.FC<ScanCropperModalProps> = ({
         {draggingCorner !== null && loupeScreenPos && (
           <div
             style={{
-              left: `${loupeScreenPos.x}px`,
-              top: `${loupeScreenPos.y}px`,
+              left: `clamp(64px, ${loupeScreenPos.x}px, 100% - 64px)`,
+              top: `clamp(64px, ${loupeScreenPos.y}px, 100dvh - 64px)`,
               transform: 'translate(-50%, -50%)',
             }}
             className="pointer-events-none fixed z-[60] h-28 w-28 overflow-hidden rounded-full border-2 border-white shadow-2xl ring-2 ring-indigo-500"
           >
-            <canvas ref={loupeCanvasRef} width={112} height={112} className="h-full w-full" />
+            <canvas ref={loupeCanvasRef} width={LOUPE_SIZE * 2} height={LOUPE_SIZE * 2} className="h-full w-full" />
           </div>
         )}
       </div>
 
       {/* Controls & Filter Toolbar */}
-      <div className="border-t border-white/10 bg-slate-900/95 px-4 pt-3 pb-4">
+      <div className="shrink-0 border-t border-white/10 bg-slate-900/95 px-4 pt-3 pb-4">
         {activeTab === 'crop' ? (
           <div className="mx-auto mb-3 flex max-w-xl flex-wrap items-center justify-center gap-2">
             <button

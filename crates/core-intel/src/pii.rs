@@ -158,9 +158,10 @@ fn is_tax_id_context(text: &str, start: usize) -> bool {
 fn has_phone_context(text: &str, start: usize) -> bool {
     let window_start = floor_char_boundary(text, start.saturating_sub(32));
     let prefix = fold_lower(&text[window_start..start]);
-    ["sdt", "dien thoai", "phone", "tel", "mobile", "hotline", "dt:"]
+    let label = prefix.trim_end_matches([' ', ':', '-', '.']);
+    ["sdt", "dien thoai", "phone", "tel", "mobile", "hotline", "dt"]
         .iter()
-        .any(|m| prefix.contains(m))
+        .any(|m| label.ends_with(m))
 }
 
 fn has_bank_context(line: &str) -> bool {
@@ -425,13 +426,14 @@ fn scan_line(
             }
             let abs_start = line_offset + inner.start();
             let abs_end = line_offset + inner.end();
-            // Do not swallow phone numbers unless preceded directly by an account prefix.
-            let looks_like_phone =
-                digits.len() == 10 && digits.starts_with('0') && !has_bank_prefix_near(line, inner.start());
-            if looks_like_phone && has_phone_context(line, inner.start()) {
+            // An explicit phone label takes precedence over nearby bank details.
+            let looks_like_phone = (digits.len() == 10 && digits.starts_with('0'))
+                || (digits.len() == 11 && digits.starts_with("02"));
+            let bank_prefix = has_bank_prefix_near(line, inner.start());
+            if looks_like_phone && (!bank_prefix || has_phone_context(line, inner.start())) {
                 continue;
             }
-            if has_bank_prefix_near(line, inner.start()) || (!looks_like_phone && digits.len() >= 9) {
+            if bank_prefix || digits.len() >= 9 {
                 push_match(
                     results,
                     occupied,
@@ -484,8 +486,9 @@ fn scan_line(
         let Some(inner) = caps.get(1) else { continue };
         let raw = inner.as_str();
         let digits = digits_only(raw);
-        if is_tax_id_context(line, inner.start())
-            || has_invoice_number_context(line, inner.start())
+        if (is_tax_id_context(line, inner.start())
+            || has_invoice_number_context(line, inner.start()))
+            && !has_phone_context(line, inner.start())
         {
             continue;
         }

@@ -15,7 +15,7 @@ fn tax_id_re() -> &'static Regex {
 fn invoice_num_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:so hoa don|hoa don so|invoice\s*(?:no\.?|number|#)|inv\s*#?|\bso\b)[\s:#.-]*([A-Z0-9][A-Z0-9\-/]{2,24})").unwrap()
+        Regex::new(r"(?i)(?:so hoa don|hoa don so|invoice\s*(?:no\.?|number|#)|inv\s*#?|(\bso\b))[\s:#.-]*([A-Z0-9][A-Z0-9\-/]{2,24})").unwrap()
     })
 }
 
@@ -28,7 +28,7 @@ fn number_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     // Captures numbers like `1.250.000`, `1.250. 000`, `1,247.75`, `113.636`, `97.75`, `450,75`, `50000`.
     RE.get_or_init(|| {
-        Regex::new(r"\d{1,3}(?:[.,]\s?\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{1,2}|\d{4,}").unwrap()
+        Regex::new(r"\d{1,4}(?:[.,]\s?\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{1,2}|\d{4,}").unwrap()
     })
 }
 
@@ -86,11 +86,11 @@ pub fn parse_money_amount(raw: &str, currency_hint: Currency) -> Option<f64> {
         }
         (1, 0) => {
             let parts: Vec<&str> = compact.split('.').collect();
-            if parts[1].len() == 3 && (currency_hint == Currency::Vnd || currency_hint == Currency::Eur)
+            // OCR may drop the first separator in 1.250.000, leaving 1250.000.
+            if parts[1].len() == 3
+                && (matches!(currency_hint, Currency::Vnd | Currency::Eur)
+                    || (currency_hint == Currency::Unknown && parts[0].len() <= 4))
             {
-                // `113.636` in VND is 113,636 (dot = thousands separator).
-                compact.replace('.', "")
-            } else if parts[1].len() == 3 && currency_hint == Currency::Unknown && parts[0].len() <= 3 {
                 compact.replace('.', "")
             } else {
                 compact
@@ -186,17 +186,20 @@ pub fn parse_invoice(text: &str) -> ParsedInvoice {
         }
     }
 
-    // Extract Invoice Number
-    for line in text.lines() {
+    // Use a bare "Số" only as a fallback, since it also occurs in "Mẫu số".
+    'numbers: for line in text.lines() {
         let cleaned = clean_line_noise(line);
         let folded = crate::vn_text::fold_vietnamese(&cleaned);
-        if let Some(caps) = invoice_num_re().captures(&folded) {
-            let candidate = caps[1].trim().to_string();
-            // Avoid accidentally matching plain labels or dates.
-            if candidate.chars().any(|c| c.is_ascii_digit()) {
-                inv.invoice_number = Some(candidate);
-                break;
+        for caps in invoice_num_re().captures_iter(&folded) {
+            let candidate = &caps[2];
+            if !candidate.chars().any(|c| c.is_ascii_digit()) {
+                continue;
             }
+            if caps.get(1).is_none() {
+                inv.invoice_number = Some(candidate.to_string());
+                break 'numbers;
+            }
+            inv.invoice_number.get_or_insert_with(|| candidate.to_string());
         }
     }
 
@@ -208,7 +211,8 @@ pub fn parse_invoice(text: &str) -> ParsedInvoice {
     let mut vat_candidates: Vec<f64> = Vec::new();
     let mut total_candidates: Vec<f64> = Vec::new();
 
-    for raw_line in text.lines() {
+    let mut lines = text.lines().peekable();
+    while let Some(raw_line) = lines.next() {
         let line = clean_line_noise(raw_line);
         if line.is_empty() {
             continue;
@@ -251,15 +255,31 @@ pub fn parse_invoice(text: &str) -> ParsedInvoice {
             || lower.contains("balance due")
             || (lower.contains("total") && !is_subtotal);
 
+        // OCR sometimes puts the value on its own line. Never borrow a
+        // number from another labeled field.
+        let mut amount = || {
+            extract_amount_from_line(&line, hint).or_else(|| {
+                static VALUE: OnceLock<Regex> = OnceLock::new();
+                let value = VALUE.get_or_init(|| {
+                    Regex::new(r"(?i)^(?:vnd|vnđ|usd|eur|gbp|jpy|[₫đ$€£¥])?\s*\d[\d., ]*\s*(?:vnd|vnđ|usd|eur|gbp|jpy|[₫đ$€£¥])?$").unwrap()
+                });
+                let next = clean_line_noise(lines.peek()?);
+                if !value.is_match(&next) {
+                    return None;
+                }
+                extract_amount_from_line(&next, line_currency_hint(&next, hint))
+            })
+        };
+
         if is_total && !lower.contains("cong tien hang") {
-            if let Some(amt) = extract_amount_from_line(&line, hint) {
+            if let Some(amt) = amount() {
                 total_candidates.push(amt);
             }
             continue;
         }
 
         if is_subtotal {
-            if let Some(amt) = extract_amount_from_line(&line, hint) {
+            if let Some(amt) = amount() {
                 subtotal_candidates.push(amt);
             }
             continue;
@@ -273,7 +293,7 @@ pub fn parse_invoice(text: &str) -> ParsedInvoice {
                     }
                 }
             }
-            if let Some(amt) = extract_amount_from_line(&line, hint) {
+            if let Some(amt) = amount() {
                 vat_candidates.push(amt);
             }
         }
