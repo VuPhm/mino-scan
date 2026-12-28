@@ -5,6 +5,7 @@ members = [
     "core-pdf",
     "core-store",
     "ffi-mobile",
+    "wasm-web",
 ]
 
 [workspace.package]

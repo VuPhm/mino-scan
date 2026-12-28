@@ -22,8 +22,10 @@ apps/ios/Packages/MinoCoreKit/Artifacts/*.xcframework/
 node_modules/
 dist/
 pkg/
+*.tsbuildinfo
 .wrangler/
 .dev.vars
+.certs/
 
 # macOS & Editor
 .DS_Store

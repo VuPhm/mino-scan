@@ -10,3 +10,6 @@ rust_xlsxwriter.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rust_xlsxwriter = { version = "0.79", features = ["wasm"] }
