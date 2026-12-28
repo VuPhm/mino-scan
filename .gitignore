@@ -1,0 +1,32 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Xcode / iOS / Swift
+DerivedData/
+build/
+*.xcuserdata
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+.swiftpm/
+.build/
+apps/ios/.derivedData/
+apps/ios/Packages/MinoCoreKit/Artifacts/*.xcframework/
+
+# Web / Node / Wasm
+node_modules/
+dist/
+pkg/
+.wrangler/
+.dev.vars
+
+# macOS & Editor
+.DS_Store
+.env
+.env.*
+!.env.example
